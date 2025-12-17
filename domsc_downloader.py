@@ -216,11 +216,54 @@ class DOMSCDownloader:
         return None
 
     def extrair_paginas(self, pdf_path: Path, pag_inicio: int, pag_fim: int, output_path: Path) -> Optional[Path]:
-        """Extrai páginas de um PDF."""
-        if not PYPDF_AVAILABLE:
-            self.log("[ERRO] pypdf não instalado")
+        """Extrai páginas de um PDF preservando a estrutura (tags).
+
+        Usa qpdf se disponível (preserva Tagged PDF), senão usa pypdf.
+        """
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Tenta usar qpdf primeiro (preserva estrutura/tags)
+        if shutil.which("qpdf"):
+            return self._extrair_com_qpdf(pdf_path, pag_inicio, pag_fim, output_path)
+
+        # Fallback: pypdf (não preserva tags)
+        if PYPDF_AVAILABLE:
+            self.log("[AVISO] qpdf não encontrado, usando pypdf (tags serão perdidas)")
+            return self._extrair_com_pypdf(pdf_path, pag_inicio, pag_fim, output_path)
+
+        self.log("[ERRO] Nenhuma ferramenta de extração disponível (instale qpdf ou pypdf)")
+        return None
+
+    def _extrair_com_qpdf(self, pdf_path: Path, pag_inicio: int, pag_fim: int, output_path: Path) -> Optional[Path]:
+        """Extrai páginas usando qpdf (preserva estrutura/tags do PDF)."""
+        self.log(f"Extraindo páginas {pag_inicio}-{pag_fim} (qpdf)...", end=" ")
+
+        try:
+            result = subprocess.run(
+                ["qpdf", str(pdf_path), "--pages", ".", f"{pag_inicio}-{pag_fim}", "--", str(output_path)],
+                capture_output=True,
+                text=True,
+                timeout=120
+            )
+
+            if result.returncode != 0:
+                self.log(f"ERRO: {result.stderr}")
+                return None
+
+            num_paginas = pag_fim - pag_inicio + 1
+            size_mb = output_path.stat().st_size / (1024 * 1024)
+            self.log(f"OK ({num_paginas} páginas, {size_mb:.1f} MB)")
+            return output_path
+
+        except subprocess.TimeoutExpired:
+            self.log("ERRO: timeout")
+            return None
+        except Exception as e:
+            self.log(f"ERRO: {e}")
             return None
 
+    def _extrair_com_pypdf(self, pdf_path: Path, pag_inicio: int, pag_fim: int, output_path: Path) -> Optional[Path]:
+        """Extrai páginas usando pypdf (não preserva estrutura/tags)."""
         reader = PdfReader(str(pdf_path))
         writer = PdfWriter()
 
@@ -228,12 +271,11 @@ class DOMSCDownloader:
         start_idx = pag_inicio - 1
         end_idx = min(pag_fim, len(reader.pages))
 
-        self.log(f"Extraindo páginas {pag_inicio}-{pag_fim}...", end=" ")
+        self.log(f"Extraindo páginas {pag_inicio}-{pag_fim} (pypdf)...", end=" ")
 
         for i in range(start_idx, end_idx):
             writer.add_page(reader.pages[i])
 
-        output_path.parent.mkdir(parents=True, exist_ok=True)
         with open(output_path, "wb") as f:
             writer.write(f)
 
