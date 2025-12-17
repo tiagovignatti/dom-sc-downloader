@@ -2,24 +2,24 @@
 """
 DOM/SC Downloader - Baixa atos do Diário Oficial dos Municípios de Santa Catarina
 
-Baixa todos os atos de um município em uma data específica e gera um PDF consolidado.
+Extrai as páginas de um município da edição oficial assinada do DOM/SC.
 
 Uso:
-    python domsc_downloader.py --municipio "Penha"
-    python domsc_downloader.py --municipio "Penha" --data 2025-12-16
-    python domsc_downloader.py --codigo 136 --data 2025-12-16
+    python domsc_downloader.py --municipio "Penha" --data 2025-11-24
+    python domsc_downloader.py --codigo 136 --data 2025-11-24
 """
 
 import argparse
-import json
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
+from urllib.parse import urljoin
 
 try:
     import requests
@@ -30,7 +30,7 @@ except ImportError:
     sys.exit(1)
 
 try:
-    from pypdf import PdfWriter
+    from pypdf import PdfReader, PdfWriter
     PYPDF_AVAILABLE = True
 except ImportError:
     PYPDF_AVAILABLE = False
@@ -59,6 +59,7 @@ MUNICIPIOS = {
     "lages": 104,
     "jaraguá do sul": 98,
     "jaragua do sul": 98,
+    "itapema": 133,
 }
 
 BASE_URL = "https://diariomunicipal.sc.gov.br"
@@ -77,84 +78,12 @@ class DOMSCDownloader:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.verbose = verbose
+        self.cache_dir = Path(tempfile.gettempdir()) / "domsc_cache"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     def log(self, msg: str, end: str = "\n"):
         if self.verbose:
             print(msg, end=end, flush=True)
-
-    def _verificar_libreoffice(self) -> bool:
-        return shutil.which("libreoffice") is not None or shutil.which("soffice") is not None
-
-    def converter_docx_para_pdf(self, docx_path: Path) -> Optional[Path]:
-        if not self._verificar_libreoffice():
-            return None
-
-        libreoffice_cmd = shutil.which("libreoffice") or shutil.which("soffice")
-
-        try:
-            subprocess.run(
-                [libreoffice_cmd, "--headless", "--convert-to", "pdf",
-                 "--outdir", str(docx_path.parent), str(docx_path)],
-                capture_output=True, timeout=120
-            )
-            pdf_path = docx_path.with_suffix(".pdf")
-            return pdf_path if pdf_path.exists() else None
-        except:
-            return None
-
-    def consolidar_pdfs(self, diretorio: Path, nome_saida: str) -> Optional[Path]:
-        if not PYPDF_AVAILABLE:
-            self.log("\n[ERRO] pypdf não instalado. Execute: pip install pypdf")
-            return None
-
-        self.log(f"\nConsolidando PDFs...")
-
-        docx_files = list(diretorio.glob("*.docx")) + list(diretorio.glob("*.doc"))
-        pdf_files = [p for p in diretorio.glob("*.pdf") if p.name != nome_saida]
-
-        if docx_files and self._verificar_libreoffice():
-            self.log(f"  Convertendo {len(docx_files)} DOCX para PDF...")
-            for docx in docx_files:
-                pdf_esperado = docx.with_suffix(".pdf")
-                if pdf_esperado.exists():
-                    if pdf_esperado not in pdf_files:
-                        pdf_files.append(pdf_esperado)
-                    continue
-                self.log(f"    {docx.name}...", end=" ")
-                pdf = self.converter_docx_para_pdf(docx)
-                if pdf:
-                    pdf_files.append(pdf)
-                    self.log("OK")
-                else:
-                    self.log("FALHOU")
-
-        if not pdf_files:
-            self.log("  Nenhum PDF disponível.")
-            return None
-
-        pdf_files = sorted(pdf_files, key=lambda p: int(re.match(r"(\d+)", p.name).group(1)) if re.match(r"(\d+)", p.name) else 0)
-
-        self.log(f"  Mesclando {len(pdf_files)} PDF(s)...")
-
-        try:
-            merger = PdfWriter()
-            for pdf in pdf_files:
-                try:
-                    merger.append(str(pdf))
-                except Exception as e:
-                    self.log(f"    [WARN] {pdf.name}: {e}")
-
-            output_path = diretorio / nome_saida
-            with open(output_path, "wb") as f:
-                merger.write(f)
-            merger.close()
-
-            tamanho_mb = output_path.stat().st_size / (1024 * 1024)
-            self.log(f"  Gerado: {nome_saida} ({tamanho_mb:.1f} MB)")
-            return output_path
-        except Exception as e:
-            self.log(f"  [ERRO] {e}")
-            return None
 
     def get_codigo_municipio(self, nome: str) -> Optional[int]:
         if nome.isdigit():
@@ -162,186 +91,220 @@ class DOMSCDownloader:
         nome_lower = nome.lower().strip()
         return MUNICIPIOS.get(nome_lower)
 
-    def descobrir_entidades(self, cod_municipio: int, data: datetime) -> dict:
-        url = f"{BASE_URL}/?r=pesquisa/municipio&data={data.strftime('%Y-%m-%d')}&id={cod_municipio}"
+    def get_nome_municipio(self, codigo: int) -> str:
+        """Retorna o nome do município pelo código."""
+        for nome, cod in MUNICIPIOS.items():
+            if cod == codigo and not any(c.isdigit() for c in nome):
+                return nome.title()
+        return f"municipio_{codigo}"
+
+    def obter_url_edicao_assinada(self, data: datetime) -> Optional[str]:
+        """Obtém a URL da edição assinada para uma data."""
+        data_str = data.strftime("%d/%m/%Y")
+        url = f"{BASE_URL}/?r=site/edicoes&edicao={data_str}"
+
+        self.log(f"Buscando edição de {data_str}...", end=" ")
+
         try:
             response = self.session.get(url, timeout=30)
             response.raise_for_status()
-        except:
-            return {}
-
-        soup = BeautifulSoup(response.text, "html.parser")
-        entidades = {}
-        for link in soup.find_all("a", href=re.compile(r"r=pesquisa/entidade.*id=\d+")):
-            match = re.search(r"id=(\d+)", link.get("href", ""))
-            if match:
-                entidades[match.group(1)] = link.get_text(strip=True)
-        return entidades
-
-    def buscar_atos_entidade(self, id_entidade: str, data: datetime) -> list:
-        atos = []
-        pagina = 1
-        data_str = data.strftime("%Y-%m-%d")
-
-        while pagina <= 20:
-            url = f"{BASE_URL}/?r=pesquisa/entidade&id={id_entidade}&data={data_str}"
-            if pagina > 1:
-                url += f"&AtoASolrDocument_page={pagina}"
-
-            try:
-                response = self.session.get(url, timeout=30)
-                response.raise_for_status()
-            except:
-                break
-
-            soup = BeautifulSoup(response.text, "html.parser")
-            resultado_div = soup.find("div", class_="resultado-pesquisa")
-            if not resultado_div:
-                break
-
-            encontrou = False
-            for h4 in resultado_div.find_all("h4"):
-                link = h4.find("a", href=re.compile(r"/atos/\d+"))
-                if not link:
-                    continue
-
-                match = re.search(r"/atos/(\d+)", link.get("href", ""))
-                if not match:
-                    continue
-
-                encontrou = True
-                ato_id = match.group(1)
-                titulo = link.get_text(strip=True)
-                parent = h4.find_parent()
-
-                url_download = None
-                dl = parent.find("a", href=re.compile(r"autopublicacaoAssinado"))
-                if dl:
-                    url_download = dl.get("href")
-                    if not url_download.startswith("http"):
-                        url_download = f"{BASE_URL}{url_download}"
-
-                if not url_download:
-                    dl = parent.find("a", href=re.compile(r"/arquivosbd/"))
-                    if dl:
-                        url_download = dl.get("href")
-                        if not url_download.startswith("http"):
-                            url_download = f"{BASE_URL}{url_download}"
-
-                if not url_download:
-                    url_download = f"{BASE_URL}/?r=site/autopublicacaoAssinado&id={ato_id}"
-
-                atos.append({"id": ato_id, "titulo": titulo, "url_download": url_download})
-
-            if not encontrou:
-                break
-
-            paginacao = soup.find("div", class_="pagination")
-            if paginacao:
-                next_link = paginacao.find("li", class_="next")
-                if next_link and "disabled" in next_link.get("class", []):
-                    break
-            else:
-                break
-
-            pagina += 1
-            time.sleep(0.3)
-
-        return atos
-
-    def baixar_ato(self, url: str, output_path: Path) -> Optional[Path]:
-        try:
-            response = self.session.get(url, timeout=60, allow_redirects=True)
-            response.raise_for_status()
-
-            content_type = response.headers.get("Content-Type", "").lower()
-            if "pdf" in content_type or response.content[:4] == b"%PDF":
-                output_path = output_path.with_suffix(".pdf")
-            elif "word" in content_type or "docx" in content_type:
-                output_path = output_path.with_suffix(".docx")
-
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(output_path, "wb") as f:
-                f.write(response.content)
-            return output_path
-        except:
+        except requests.RequestException as e:
+            self.log(f"ERRO: {e}")
             return None
 
-    def baixar(self, cod_municipio: int, data: datetime, nome_municipio: str = "") -> dict:
-        data_str = data.strftime("%Y-%m-%d")
-        self.log(f"\nBaixando atos: {data.strftime('%d/%m/%Y')}")
+        soup = BeautifulSoup(response.text, "html.parser")
 
-        entidades = self.descobrir_entidades(cod_municipio, data)
-        if not entidades:
-            self.log("Nenhuma publicação encontrada.")
-            return {"total": 0, "baixados": 0, "pdf_consolidado": None}
-
-        self.log(f"Entidades: {len(entidades)}")
-
-        data_dir = self.output_dir / f"municipio_{cod_municipio}" / data_str
-        data_dir.mkdir(parents=True, exist_ok=True)
-
-        todos_atos = []
-        baixados = []
-
-        for id_ent, nome_ent in entidades.items():
-            self.log(f"\n  {nome_ent}:")
-            atos = self.buscar_atos_entidade(id_ent, data)
-
-            if not atos:
-                self.log("    Nenhum ato.")
-                continue
-
-            self.log(f"    {len(atos)} ato(s)")
-
-            for ato in atos:
-                todos_atos.append(ato)
-                titulo_safe = re.sub(r'[<>:"/\\|?*]', '_', ato["titulo"][:80]).strip()
-                ext = ".docx" if ".docx" in ato["url_download"].lower() else ".pdf"
-                filename = f"{ato['id']}_{titulo_safe}{ext}"
-                output_path = data_dir / filename
-
-                existing = list(data_dir.glob(f"{ato['id']}_*"))
-                if existing:
-                    self.log(f"    [SKIP] {ato['id']}")
-                    baixados.append(str(existing[0]))
-                    continue
-
-                self.log(f"    [DOWN] {ato['id']}...", end=" ")
-                result = self.baixar_ato(ato["url_download"], output_path)
-                if result:
-                    baixados.append(str(result))
+        # Procura link para edição geral assinada
+        for link in soup.find_all("a", href=re.compile(r"edicao.*assinada\.pdf")):
+            href = link.get("href", "")
+            # Verifica se é edição geral (não específica de um município)
+            row = link.find_parent("tr")
+            if row:
+                cells = row.find_all("td")
+                if cells and "Edição Geral" in cells[0].get_text():
                     self.log("OK")
+                    return href
+
+        # Fallback: primeiro link de edição assinada
+        link = soup.find("a", href=re.compile(r"edicao.*assinada\.pdf"))
+        if link:
+            self.log("OK")
+            return link.get("href")
+
+        self.log("Não encontrada")
+        return None
+
+    def baixar_edicao_assinada(self, url: str, data: datetime) -> Optional[Path]:
+        """Baixa a edição assinada (com cache)."""
+        # Usa cache baseado na URL
+        filename = url.split("/")[-1]
+        cache_path = self.cache_dir / filename
+
+        if cache_path.exists():
+            self.log(f"Usando cache: {filename}")
+            return cache_path
+
+        self.log(f"Baixando edição ({filename})...", end=" ")
+
+        try:
+            response = self.session.get(url, timeout=300, stream=True)
+            response.raise_for_status()
+
+            total = int(response.headers.get('content-length', 0))
+            with open(cache_path, 'wb') as f:
+                downloaded = 0
+                for chunk in response.iter_content(chunk_size=8192):
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if total:
+                        pct = downloaded * 100 // total
+                        self.log(f"\rBaixando edição ({filename})... {pct}%", end="")
+
+            self.log(f"\rBaixando edição ({filename})... OK ({total/1024/1024:.1f} MB)")
+            return cache_path
+
+        except requests.RequestException as e:
+            self.log(f"ERRO: {e}")
+            if cache_path.exists():
+                cache_path.unlink()
+            return None
+
+    def extrair_sumario(self, pdf_path: Path) -> dict:
+        """Extrai o sumário do PDF (município -> página inicial)."""
+        if not PYPDF_AVAILABLE:
+            return {}
+
+        reader = PdfReader(str(pdf_path))
+
+        # Extrai texto das primeiras páginas (sumário)
+        sumario_text = ""
+        for i in range(min(10, len(reader.pages))):
+            sumario_text += reader.pages[i].extract_text() + "\n"
+
+        # Padrão: "Nome do Município .....número"
+        pattern = r'([A-ZÀ-Ú][a-zà-ú]+(?:\s+[A-Za-zÀ-Ú][a-zà-ú\'°]+)*)\s*\.{2,}\s*(\d+)'
+        matches = re.findall(pattern, sumario_text)
+
+        # Cria dicionário ordenado por página
+        municipios = {}
+        for nome, pagina in matches:
+            nome_limpo = nome.strip()
+            # Ignora entradas que não são municípios
+            if nome_limpo.upper() in ["MUNICÍPIOS", "SUMÁRIO", "ENTIDADES"]:
+                continue
+            municipios[nome_limpo] = int(pagina)
+
+        return municipios
+
+    def encontrar_paginas_municipio(self, sumario: dict, nome_municipio: str) -> Optional[Tuple[int, int]]:
+        """Encontra as páginas inicial e final de um município no sumário."""
+        # Normaliza nome para busca
+        nome_busca = nome_municipio.lower().strip()
+
+        # Ordena municípios por página
+        municipios_ordenados = sorted(sumario.items(), key=lambda x: x[1])
+
+        for i, (nome, pag_inicio) in enumerate(municipios_ordenados):
+            if nome_busca in nome.lower() or nome.lower() in nome_busca:
+                # Página final = página do próximo município - 1
+                if i < len(municipios_ordenados) - 1:
+                    pag_fim = municipios_ordenados[i + 1][1] - 1
                 else:
-                    self.log("ERRO")
+                    pag_fim = pag_inicio + 50  # Último município, estima 50 páginas
+                return (pag_inicio, pag_fim)
 
-                time.sleep(0.3)
+        return None
 
-        # Consolidar PDFs
-        pdf_consolidado = None
-        if baixados:
-            nome_mun = nome_municipio or f"municipio_{cod_municipio}"
-            nome_mun_safe = re.sub(r'[<>:"/\\|?*]', '_', nome_mun)
-            nome_arquivo = f"{nome_mun_safe}_{data_str}.pdf"
-            pdf_consolidado = self.consolidar_pdfs(data_dir, nome_arquivo)
+    def extrair_paginas(self, pdf_path: Path, pag_inicio: int, pag_fim: int, output_path: Path) -> Optional[Path]:
+        """Extrai páginas de um PDF."""
+        if not PYPDF_AVAILABLE:
+            self.log("[ERRO] pypdf não instalado")
+            return None
 
-        return {
-            "total": len(todos_atos),
-            "baixados": len(baixados),
-            "diretorio": str(data_dir),
-            "pdf_consolidado": str(pdf_consolidado) if pdf_consolidado else None,
-        }
+        reader = PdfReader(str(pdf_path))
+        writer = PdfWriter()
+
+        # Ajusta para índice base 0
+        start_idx = pag_inicio - 1
+        end_idx = min(pag_fim, len(reader.pages))
+
+        self.log(f"Extraindo páginas {pag_inicio}-{pag_fim}...", end=" ")
+
+        for i in range(start_idx, end_idx):
+            writer.add_page(reader.pages[i])
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(output_path, "wb") as f:
+            writer.write(f)
+
+        size_mb = output_path.stat().st_size / (1024 * 1024)
+        self.log(f"OK ({end_idx - start_idx} páginas, {size_mb:.1f} MB)")
+
+        return output_path
+
+    def baixar(self, cod_municipio: int, data: datetime, nome_municipio: str = "") -> dict:
+        """Baixa o diário oficial de um município extraindo da edição assinada."""
+
+        if not PYPDF_AVAILABLE:
+            self.log("[ERRO] pypdf não instalado. Execute: pip install pypdf")
+            return {"success": False, "error": "pypdf não instalado"}
+
+        nome_mun = nome_municipio or self.get_nome_municipio(cod_municipio)
+        data_str = data.strftime("%Y-%m-%d")
+
+        # 1. Obtém URL da edição assinada
+        url_edicao = self.obter_url_edicao_assinada(data)
+        if not url_edicao:
+            return {"success": False, "error": "Edição não encontrada para esta data"}
+
+        # 2. Baixa a edição (com cache)
+        pdf_edicao = self.baixar_edicao_assinada(url_edicao, data)
+        if not pdf_edicao:
+            return {"success": False, "error": "Falha ao baixar edição"}
+
+        # 3. Extrai sumário
+        self.log("Analisando sumário...", end=" ")
+        sumario = self.extrair_sumario(pdf_edicao)
+        if not sumario:
+            self.log("ERRO")
+            return {"success": False, "error": "Não foi possível extrair sumário"}
+        self.log(f"OK ({len(sumario)} municípios)")
+
+        # 4. Encontra páginas do município
+        paginas = self.encontrar_paginas_municipio(sumario, nome_mun)
+        if not paginas:
+            self.log(f"[ERRO] Município '{nome_mun}' não encontrado na edição")
+            return {"success": False, "error": f"Município não encontrado na edição"}
+
+        pag_inicio, pag_fim = paginas
+        self.log(f"Município: {nome_mun} (páginas {pag_inicio}-{pag_fim})")
+
+        # 5. Extrai páginas
+        nome_safe = re.sub(r'[<>:"/\\|?*]', '_', nome_mun)
+        output_dir = self.output_dir / f"municipio_{cod_municipio}"
+        output_path = output_dir / f"{nome_safe}_{data_str}.pdf"
+
+        resultado = self.extrair_paginas(pdf_edicao, pag_inicio, pag_fim, output_path)
+
+        if resultado:
+            return {
+                "success": True,
+                "pdf": str(resultado),
+                "paginas": f"{pag_inicio}-{pag_fim}",
+                "total_paginas": pag_fim - pag_inicio + 1,
+            }
+        else:
+            return {"success": False, "error": "Falha ao extrair páginas"}
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Baixa atos do DOM/SC e gera PDF consolidado",
+        description="Baixa diário oficial de município do DOM/SC (edição assinada)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Exemplos:
-  python domsc_downloader.py --municipio "Penha"
-  python domsc_downloader.py --municipio "Penha" --data 2025-12-16
-  python domsc_downloader.py --codigo 136 --data 2025-12-16
+  python domsc_downloader.py --municipio "Penha" --data 2025-11-24
+  python domsc_downloader.py --codigo 136 --data 2025-11-24
   python domsc_downloader.py --listar-municipios
         """
     )
@@ -376,7 +339,7 @@ Exemplos:
 
     if args.codigo:
         cod_municipio = args.codigo
-        nome_municipio = ""
+        nome_municipio = downloader.get_nome_municipio(args.codigo)
     else:
         cod_municipio = downloader.get_codigo_municipio(args.municipio)
         nome_municipio = args.municipio
@@ -397,19 +360,20 @@ Exemplos:
     print("=" * 50)
     print("DOM/SC Downloader")
     print("=" * 50)
-    print(f"Município: {nome_municipio or cod_municipio}")
+    print(f"Município: {nome_municipio}")
     print(f"Data: {data.strftime('%d/%m/%Y')}")
     print("=" * 50)
 
     resultado = downloader.baixar(cod_municipio, data, nome_municipio)
 
     print("\n" + "=" * 50)
-    print("RESUMO")
+    print("RESULTADO")
     print("=" * 50)
-    print(f"Atos encontrados: {resultado['total']}")
-    print(f"Arquivos baixados: {resultado['baixados']}")
-    if resultado.get('pdf_consolidado'):
-        print(f"PDF consolidado: {resultado['pdf_consolidado']}")
+    if resultado.get("success"):
+        print(f"PDF gerado: {resultado['pdf']}")
+        print(f"Páginas: {resultado['paginas']} ({resultado['total_paginas']} páginas)")
+    else:
+        print(f"Erro: {resultado.get('error', 'Desconhecido')}")
     print("=" * 50)
 
 

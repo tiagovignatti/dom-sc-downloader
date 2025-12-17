@@ -1,6 +1,13 @@
 # DOM/SC Downloader
 
-Baixa atos do **Diário Oficial dos Municípios de Santa Catarina** (DOM/SC) e gera um PDF consolidado.
+Extrai o diário oficial de um município da **edição assinada** do DOM/SC (Diário Oficial dos Municípios de Santa Catarina).
+
+## Como funciona
+
+1. Baixa a edição diária assinada do DOM/SC (~20-30 MB)
+2. Analisa o sumário para encontrar as páginas do município
+3. Extrai apenas as páginas do município solicitado
+4. Gera um PDF limpo e formatado (~0.5 MB)
 
 ## Instalação
 
@@ -11,9 +18,6 @@ source venv/bin/activate
 
 # Instalar dependências
 pip install requests beautifulsoup4 pypdf
-
-# LibreOffice (para converter DOCX em PDF)
-sudo apt install libreoffice
 ```
 
 ## Uso
@@ -22,28 +26,40 @@ sudo apt install libreoffice
 # Ativar ambiente virtual
 source venv/bin/activate
 
-# Baixar atos de hoje
-python domsc_downloader.py --municipio "Penha"
-
-# Baixar atos de uma data específica
-python domsc_downloader.py --municipio "Penha" --data 2025-12-16
+# Baixar diário de uma data específica
+python domsc_downloader.py --municipio "Penha" --data 2025-11-24
 
 # Usando código do município
-python domsc_downloader.py --codigo 136 --data 2025-12-16
+python domsc_downloader.py --codigo 136 --data 2025-11-24
+
+# Baixar diário de hoje
+python domsc_downloader.py --municipio "Penha"
 
 # Listar municípios conhecidos
 python domsc_downloader.py --listar-municipios
 ```
 
-## Saída
+## Exemplo de saída
 
 ```
-downloads/municipio_136/2025-12-16/
-├── 7838930_DECRETO....pdf
-├── 7835542_CONTRATO....docx
-├── 7835542_CONTRATO....pdf  (convertido)
-├── ...
-└── Penha_2025-12-16.pdf  ← PDF CONSOLIDADO
+==================================================
+DOM/SC Downloader
+==================================================
+Município: Penha
+Data: 24/11/2025
+==================================================
+Buscando edição de 24/11/2025... OK
+Usando cache: 1764001741_edicao_5000_assinada.pdf
+Analisando sumário... OK (84 municípios)
+Município: Penha (páginas 687-725)
+Extraindo páginas 687-725... OK (39 páginas, 0.4 MB)
+
+==================================================
+RESULTADO
+==================================================
+PDF gerado: downloads/municipio_136/Penha_2025-11-24.pdf
+Páginas: 687-725 (39 páginas)
+==================================================
 ```
 
 ## Opções
@@ -57,11 +73,16 @@ downloads/municipio_136/2025-12-16/
 | `-q, --quiet` | Modo silencioso |
 | `--listar-municipios` | Lista municípios conhecidos |
 
+## Cache
+
+As edições baixadas são armazenadas em cache (`/tmp/domsc_cache/`), evitando downloads repetidos para a mesma data.
+
 ## Códigos de Municípios
 
 | Município | Código |
 |-----------|--------|
 | Penha | 136 |
+| Itapema | 133 |
 | Balneário Camboriú | 17 |
 | Florianópolis | 68 |
 | Joinville | 101 |
@@ -70,12 +91,7 @@ downloads/municipio_136/2025-12-16/
 
 Para outros municípios: https://diariomunicipal.sc.gov.br
 
-## Sobre
-
-O DOM/SC (CIGA) publica uma edição diária consolidada com todos os municípios. Este script baixa os **atos individuais** de um município específico e gera um PDF único.
-
 ## Dependências
 
 - **requests** + **beautifulsoup4**: Web scraping
-- **pypdf**: Mesclar PDFs
-- **libreoffice**: Converter DOCX para PDF
+- **pypdf**: Manipulação de PDFs
